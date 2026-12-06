@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Bilibili Toy 创作者终端工作台。"""
+import argparse
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import curses
+from console_ui import pick, splash
+import subprocess
+import sys
+
+SKILLS = [Path.home() / p / "skills/toy" for p in (".agents", ".codex")]
+
+
+def resource(name):
+    for root in SKILLS:
+        path = root / name
+        if path.is_file():
+            return path
+    raise ValueError(f"Toy 技能中找不到 {name}")
+
+
+def sdk():
+    doc = resource("references/toy-js-sdk.md").read_text()
+    parts = re.split(r"(?m)^#{2,3} (.+)$", doc)
+    topics = {k: v.strip() for k, v in zip(parts[1::2], parts[2::2]) if v.strip()}
+    while topic := pick("页面 SDK", list(topics)):
+        print(f"\n{topic}\n\n{topics[topic]}")
+        input("\nEnter 返回接口目录 ")
+
+
+def command_list(commands):
+    for cmd in commands:
+        if not cmd.get("subcommands") or cmd.get("args"):
+            yield cmd
+        yield from command_list(cmd.get("subcommands", []))
+
+
+def confirm(message):
+    return input(f"\n{message} [y/N] ").strip().lower() == "y"
+
+
+def options(cmd):
+    flags = {f["name"]: f for f in cmd.get("flags", []) if f["name"] != "yes"}
+    values = {}
+    while flags:
+        done = "继续执行"
+        labels = {f"{'✓' if k in values else ' '} --{k}  {f['usage']}": k for k, f in flags.items()}
+        choice = pick("配置参数", [done, *labels])
+        if choice is None:
+            return None
+        if choice == done:
+            break
+        k = labels[choice]
+        f = flags[k]
+        choices = f.get("choices") or (["true", "false"] if f["type"] == "bool" else [])
+        if choices:
+            value = pick(k, ["恢复默认", *choices])
+            if value is None:
+                continue
+            if value == "恢复默认":
+                value = ""
+        else:
+            prompt = f"--{k}（留空恢复默认） › "
+            value = getpass.getpass(prompt) if k == "access-password" else input(prompt)
+        if value:
+            values[k] = value
+        else:
+            values.pop(k, None)
+    return values
+
+
+def preflight(path, values):
+    args = [sys.executable, str(resource("scripts/toy_doctor.py")), path]
+    for name in ("poster", "slug"):
+        if values.get(name):
+            args.extend(["--" + name, values[name]])
+    if subprocess.run(args).returncode:
+        print("预检失败，请修正后重试。")
+        return False
+    return confirm("已查看预检结果，上传生成预览？")
+
+
+def run_action(cmd):
+    path = cmd["path"]
+    name = " ".join(path)
+    print(f"\n{name}  ·  {cmd['short']}\n{cmd.get('long', '')}".rstrip())
+    spec = cmd.get("args", {})
+    args = []
+    for i, key in enumerate(spec.get("names", [])):
+        required = i < spec["min"] or key in ("id", "toy-id")
+        multiple = spec.get("variadic") and i == len(spec["names"]) - 1
+        hint = "，多个值用空格分隔" if multiple else ""
+        value = input(f"{key}（{'必填' if required else '可选'}{hint}） › ").strip()
+        if not value:
+            if required:
+                raise ValueError(f"缺少 {key}")
+            break
+        args.extend(value.split() if multiple else [os.path.expanduser(value) if key == "path" else value])
+    values = options(cmd)
+    if values is None:
+        return
+    if name in ("video bind", "video unbind") and not values.get("toy"):
+        values["toy"] = input("目标 Toy ID › ").strip()
+        if not values["toy"]:
+            raise ValueError("缺少目标 Toy ID")
+    flags = [f"--{k}={v}" for k, v in values.items()]
+    summary = shlex.join([name, *args, *(f"--{k}={'******' if k == 'access-password' else v}" for k,v in values.items())])
+
+    def invoke(yes=False, capture=False):
+        argv = ["toy", *path, "--json", *flags]
+        if yes:
+            argv.append("--yes")
+        return subprocess.run([*argv, "--", *args], text=True,
+                              stdout=subprocess.PIPE if capture else None)
+
+    publish = name in ("create", "update")
+    package = args[-1] if name == "create" or (name == "update" and len(args) == 2) else None
+    if package:
+        if not preflight(package, values):
+            return
+        preview = invoke(capture=True)
+        print(preview.stdout)
+        preview.check_returncode()
+        data = json.loads(preview.stdout)
+        url = data.get("preview_url") or (data.get("data") or {}).get("preview_url")
+        if not url:
+            raise ValueError("CLI 未返回预览地址，流程已停止")
+        print(f"请在浏览器中检查预览：{url}")
+    yes_flag = any(f["name"] == "yes" for f in cmd.get("flags", []))
+    if publish or yes_flag or cmd.get("writes") or name in ("logout", "upgrade"):
+        action = "提交审核" if publish else "执行"
+        if not confirm(f"{action} {summary}？"):
+            return
+    invoke(yes=yes_flag).check_returncode()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sdk", action="store_true", help="直接打开页面 SDK 接口目录")
+    parser.add_argument("--no-animation", action="store_true", help="跳过启动动画")
+    args = parser.parse_args()
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        parser.exit(2, "请在交互终端中运行 btoy。\n")
+    if not args.no_animation:
+        curses.wrapper(splash)
+    if args.sdk:
+        sdk()
+        return
+    schema = json.loads(subprocess.check_output(["toy", "--help-json"], text=True))
+    commands = {f"{' '.join(c['path']):<23} {c['short']}": c for c in command_list(schema["commands"])}
+    docs = "页面 SDK                接口、示例与环境支持"
+    categories = {"video": "视频", "shared-storage": "共享存储", "notify": "账号与通知",
+                  "whoami": "账号与通知", "login": "账号与通知", "logout": "账号与通知",
+                  "version": "工具", "upgrade": "工具"}
+    groups = {label: categories.get(cmd["path"][0], "作品") for label, cmd in commands.items()}
+    groups[docs] = "开发手册"
+    state = [0, 0, ""]
+    while choice := pick("Toy 创作台", groups, groups=groups, version=schema["version"], state=state):
+        try:
+            if choice == docs:
+                sdk()
+                continue
+            run_action(commands[choice])
+        except (ValueError, OSError, subprocess.CalledProcessError) as err:
+            print(f"操作失败：{err}" if not isinstance(err, subprocess.CalledProcessError)
+                  else f"CLI 退出码：{err.returncode}")
+        except KeyboardInterrupt:
+            print("\n已中断。")
+        input("\nEnter 返回主菜单 ")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        print()
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"btoy：{exc}")
